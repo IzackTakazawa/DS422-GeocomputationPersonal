@@ -1,0 +1,475 @@
+---
+title: "Aloha_Harvest_GEOCOMP_Final"
+author: "Izack Takazawa"
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+editor: 
+  markdown: 
+    wrap: 72
+---
+
+## Research question
+
+**How are Aloha Harvest's recorded food-rescue pickup locations
+distributed across Oʻahu, and where are mapped food businesses located
+that could be further looked into as potential partnerships with the
+non-profit?**
+
+## Data set Selection
+
+The data set consists of de-identified Aloha Harvest food-rescue records
+provided by Victoria Dela Cruz. The original CSV file,
+`coded_data_2008_sep_2026.csv`, covers records from 2008 through
+September 2026.
+
+Variables used in this analysis include service date, service route,
+billing street, billing city, billing ZIP code, organization code.
+
+Pickup addresses are geocoded to obtain latitude and longitude. The maps
+are restricted to a geographic bounding box around Oʻahu and includes
+only records with usable coordinates.
+
+Potential food-business locations are retrieved from OpenStreetMap (OSM)
+using the Overpass API. The queries include selected shop and amenity
+categories, such as supermarkets, convenience stores, bakeries,
+restaurants, cafés, and fast-food establishments. OSM coverage should be
+interpreted as potential businesses to partner with, not any planned or
+confirmed donors.
+
+# 1. Data and packages
+
+## 1.1 Load packages
+
+```{r}
+library(tidyverse)
+library(lubridate)
+library(janitor)
+library(sf)
+library(ggplot2)
+library(scales)
+library(tidygeocoder)
+library(knitr)
+library(leaflet)
+library(osmdata)
+library(purrr)
+set.seed(422)
+```
+
+## 1.2 Import the pickup records
+
+```{r}
+pick_raw <- read_csv("/Users/takaz/OneDrive/DS422-GeocomputationPersonal/08_26_copy.csv", show_col_types = FALSE) |>
+  clean_names()
+
+#names(pick_raw)
+#glimpse(pick_raw)
+```
+
+# 2. Clean and prepare the pickup records
+
+```{r}
+pick <- pick_raw |>
+  rename(
+    raw_date       = `date_of_last_service_appointment`,
+    #parent_org     = `parent_org_name`,
+    #child_org      = `child_org_name`,
+    #account        = `account_name`,
+    route          = `service_resource_name`,
+    street         = `billing_street`,
+    city           = `billing_city`,
+    zip            = `billing_zip_postal_code`,
+    org_type       = `organization_type`,
+    org_subtype    = `organization_subtype`,
+    lbs_picked_up  = `actual_poundage_picked_up`,
+    pound_type     = `poundage_type`,
+    engagement     = `engagement_status`,
+    program_type   = `program_type`,
+    farmers_market = `farmers_market`
+  )
+```
+
+```{r}
+pick <- pick |>
+  filter(
+    !is.na(lbs_picked_up),
+    lbs_picked_up > 0,
+    pound_type == "Rescued",
+    !is.na(city),
+    !is.na(zip)
+  )
+
+```
+
+## 2.1 Review geographic fields and data quality
+
+```{r}
+pick |>
+  count(city, sort = TRUE) |>
+  print(n = 60)
+
+pick |>
+  count(zip, sort = TRUE) |>
+  print(n = 60)
+
+pick |>
+  count(pound_type, sort = TRUE)
+```
+
+# 3. Remove repeated records
+
+```{r}
+## Remove duplicate records
+pick <- pick |>
+  distinct(org_code, raw_date, street, lbs_picked_up, .keep_all = TRUE)
+```
+
+# 4. Geospatial preparation and pickup mapping
+
+## 4.1 Geocode unique pickup addresses
+
+Geocoding and OpenStreetMap geocoder through `tidygeocoder` converts
+each unique pickup address into latitude and longitude coordinates.
+
+```{r}
+# Create a unique address table
+address_lookup <- pick |>
+  distinct(street, city, zip) |>
+  filter(
+    !is.na(street),
+    !is.na(city),
+    !is.na(zip)
+  ) |>
+  mutate(
+    address = paste(street, city, "HI", zip, sep = ", ")
+  )
+
+# Check number of unique addresses
+nrow(address_lookup)
+```
+
+```{r}
+address_lookup <- address_lookup |>
+  tidygeocoder::geocode(
+    address = address,
+    method = "census",
+    lat = latitude,
+    long = longitude,
+    full_results = FALSE
+  )
+```
+
+## 4.2 Identify successful and failed geocoded addresses
+
+```{r}
+# Successfully geocoded
+address_lookup |>
+  filter(!is.na(latitude), !is.na(longitude)) |>
+  nrow()
+
+# Failed addresses
+failed_addresses <- address_lookup |>
+  filter(is.na(latitude) | is.na(longitude))
+
+failed_addresses
+```
+
+## 4.3 Retry the failed address using the tidygeocoder
+
+```{r}
+failed_retry <- failed_addresses |>
+  mutate(
+    address_retry = paste(street, city, "Hawaii", zip, sep = ", ")
+  )
+
+failed_retry_geocoded <- failed_retry |>
+  tidygeocoder::geocode(
+    address = address_retry,
+    method = "osm",
+    lat = latitude_osm,
+    long = longitude_osm,
+    full_results = FALSE
+  )
+```
+
+```{r}
+failed_retry_geocoded |>
+  filter(
+    is.na(latitude_osm) | is.na(longitude_osm)
+  ) |>
+  select(street, city, zip, address_retry)
+```
+
+## 4.4 Combine address data together to create one dataset
+
+```{r}
+address_lookup_updated <- address_lookup |>
+  left_join(
+    failed_retry_geocoded |>
+      select(street, city, zip, latitude_osm, longitude_osm),
+    by = c("street", "city", "zip")
+  ) |>
+  mutate(
+    latitude = coalesce(latitude, latitude_osm),
+    longitude = coalesce(longitude, longitude_osm)
+  ) |>
+  select(-latitude_osm, -longitude_osm)
+```
+
+```{r}
+pick_geocoded <- pick |>
+  left_join(
+    address_lookup_updated |>
+      select(street, city, zip, latitude, longitude),
+    by = c("street", "city", "zip")
+  )
+```
+
+# 5. Map recorded pickup locations
+
+```{r}
+# Mapbox for Oahu
+pick_clean <- pick_geocoded |>
+  filter(
+    !is.na(latitude),
+    !is.na(longitude),
+    between(latitude, 21.20, 21.80),
+    between(longitude, -158.35, -157.60)
+  )
+
+pick_sf <- st_as_sf(
+  pick_clean,
+  coords = c("longitude", "latitude"),
+  crs = 4326,
+  remove = FALSE
+)
+```
+
+```{r}
+pickup_locations <- pick_sf |>
+  group_by(route, street, city, zip, latitude, longitude) |>
+  summarise(
+    total_lbs = sum(lbs_picked_up, na.rm = TRUE),
+    pickups = n(),
+    .groups = "drop"
+  )
+```
+
+```{r}
+route_summary <- pick_clean |>
+  group_by(route) |>
+  summarise(
+    pickup_records = n(),
+    total_lbs = sum(lbs_picked_up, na.rm = TRUE),
+    unique_addresses = n_distinct(paste(street, city, zip)),
+    .groups = "drop"
+  ) |>
+  arrange(desc(total_lbs))
+```
+
+Each point represents a geocoded pickup address aggregated by service
+route and address. The color identifies the route. Multiple pickup
+records at the same address are summarized rather than displayed as
+separate overlapping points.
+
+```{r}
+route_colors <- colorFactor(
+  palette = scales::hue_pal()(n_distinct(pickup_locations$route)),
+  domain = pickup_locations$route
+)
+```
+
+```{r}
+leaflet(pickup_locations) |>
+  addProviderTiles(providers$Esri.WorldStreetMap) |>
+  addCircleMarkers(
+    lng = ~longitude,
+    lat = ~latitude,
+    color = ~route_colors(route),
+    radius = 5,
+    stroke = FALSE,
+    fillOpacity = 0.8,
+    popup = ~paste0(
+      "<b>Route:</b> ", route, "<br>",
+      "<b>Address:</b> ", street, "<br>",
+      "<b>City:</b> ", city, "<br>",
+      "<b>Pickups:</b> ", pickups, "<br>",
+      "<b>Total pounds:</b> ", scales::comma(total_lbs)
+    )
+  ) |>
+  addLegend(
+    position = "bottomright",
+    pal = route_colors,
+    values = ~route,
+    title = "Pickup Routes"
+  )
+```
+
+# 6. OpenStreetMap business locations
+
+OpenStreetMap provides geographic information and the Overpass API is
+used to retrieve selected food-related business categories within a grid
+of bounding boxes covering Oʻahu.
+
+## 6.1 Set overpass url API key
+
+```{r}
+osmdata::set_overpass_url(
+  "https://api.overpass.ch/v1/ovp_H11IKi8GELnkT4b9sbDjxTiNGs9kSa83/interpreter"
+)
+```
+
+```{r}
+# Approximate Oahu study-area bounds, divided into nine tiles
+lon_breaks <- c(-158.30, -158.08, -157.86, -157.64)
+lat_breaks <- c(21.18, 21.36, 21.54, 21.72)
+
+tile_grid <- expand.grid(lon = 1:3, lat = 1:3)
+
+tiles <- map(seq_len(nrow(tile_grid)), function(i) {
+  x <- tile_grid$lon[i]
+  y <- tile_grid$lat[i]
+
+  c(
+    xmin = lon_breaks[x],
+    ymin = lat_breaks[y],
+    xmax = lon_breaks[x + 1],
+    ymax = lat_breaks[y + 1]
+  )
+})
+```
+
+## 6.2 Set food shops and amenities
+
+```{r}
+get_food_shops <- function(bb) {
+  opq(bbox = bb, timeout = 180) |>
+    add_osm_feature(
+      key = "shop",
+      value = c(
+        "supermarket", "convenience", "bakery",
+        "greengrocer", "deli"
+      )
+    ) |>
+    osmdata_sf()
+}
+
+get_food_amenities <- function(bb) {
+  opq(bbox = bb, timeout = 180) |>
+    add_osm_feature(
+      key = "amenity",
+      value = c("restaurant", "cafe", "fast_food", "food_court")
+    ) |>
+    osmdata_sf()
+}
+```
+
+## 6.3 Retrieve the OSM data for each tile
+
+```{r}
+# Retrieve OSM data
+shop_results <- map(tiles, get_food_shops)
+food_results <- map(tiles, get_food_amenities)
+
+# Combine point features and remove unnamed locations
+food_shops <- map(shop_results, "osm_points") |>
+  bind_rows()
+
+food_amenities <- map(food_results, "osm_points") |>
+  bind_rows()
+
+potential_donors <- bind_rows(food_shops, food_amenities) |>
+  filter(!is.na(name)) |>
+  distinct(osm_id, .keep_all = TRUE) |>
+  mutate(
+    business_type = case_when(
+      shop == "supermarket" ~ "Supermarket",
+      shop == "convenience" ~ "Convenience store",
+      shop == "bakery" ~ "Bakery",
+      shop == "greengrocer" ~ "Greengrocer",
+      shop == "deli" ~ "Deli",
+      amenity == "restaurant" ~ "Restaurant",
+      amenity == "cafe" ~ "Cafe",
+      amenity == "fast_food" ~ "Fast food",
+      amenity == "food_court" ~ "Food court",
+      TRUE ~ "Other"
+    )
+  ) |>
+  st_transform(4326)
+```
+
+```{r}
+donor_summary <- potential_donors |>
+  st_drop_geometry() |>
+  count(business_type, sort = TRUE)
+```
+
+## 6.4 Map the potential donors
+
+```{r}
+donor_colors <- colorFactor(
+  palette = "Set1",
+  domain = potential_donors$business_type
+)
+
+leaflet(potential_donors) |>
+  addProviderTiles("OpenStreetMap") |>
+  addCircleMarkers(
+    radius = 5,
+    color = ~donor_colors(business_type),
+    fillOpacity = 0.8,
+    stroke = TRUE,
+    weight = 1,
+    popup = ~paste0(
+      "<b>", name, "</b><br>",
+      "Business type: ", business_type
+    ),
+    clusterOptions = markerClusterOptions()
+  ) |>
+  addLegend(
+    position = "bottomright",
+    pal = donor_colors,
+    values = ~business_type,
+    title = "Business category"
+  ) |>
+  fitBounds(-158.30, 21.18, -157.64, 21.72)
+```
+
+# 7. Results and discussion
+
+The pickup map displays where recorded collection activity is
+concentrated. The OSM workflow mapped food-business point features
+across the queried Oʻahu bounding area. These businesses are candidate
+locations for further investigation for future partners.
+
+## 7.1 Interpretation in relation to the research question
+
+Together, the maps provide a geographic description of Aloha Harvest's
+recorded pickup network and the wider distribution of selected
+food-related businesses. The pickup data show where collection activity
+has been recorded, while OSM adds a separate layer of businesses that
+may be relevant to future outreach.
+
+The current analysis is descriptive. It does not calculate road-network
+travel times, identify the nearest business to each pickup, measure
+statistically significant clusters, or test whether businesses are
+suitable donors. Those questions would require additional spatial
+analysis and, for donor suitability, information from the businesses or
+Aloha Harvest.
+
+# 8. Limitations and next steps
+
+1.  **Pickup versus delivery geography.** The supplied records describe
+    pickup activity, they do not show where food was delivered or who
+    received it.
+2.  **Geocoding accuracy and completeness.** Incomplete or ambiguous
+    addresses may fail to geocode or may be assigned an approximate
+    location. The pickup map includes only records with usable
+    coordinates inside the study-area bounds.
+3.  **Candidate businesses are not confirmed donors.** A restaurant,
+    café, or supermarket may not generate recoverable surplus food or be
+    willing and able to participate in Aloha Harvest's program.
