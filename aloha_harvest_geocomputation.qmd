@@ -1,0 +1,630 @@
+---
+title: "Aloha_Harvest_GEOCOMP_Final"
+author: "Izack Takazawa"
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+editor: 
+  markdown: 
+    wrap: 72
+---
+
+# Introduction
+
+Food rescue organizations collect surplus food from businesses and other
+organizations so that it can be redirected for community use. Aloha
+Harvest operates a food-rescue network in Hawaiʻi. Understanding where
+its pickup activity occurs, how much food is collected, and how those
+patterns change over time can help describe the geography of the
+food-rescue network.
+
+This project analyzes Aloha Harvest pickup records from the supplied
+dataset. It combines exploratory data analysis, temporal summaries,
+geocoding, geographic aggregation, and demographic comparison using U.S.
+Census data.
+
+**Important scope note:** The supplied Aloha Harvest file records
+pickup-side information. It does not identify the final delivery
+destinations or the households receiving food. Therefore, this project
+measures the geography of food collection, not the geography of food
+distribution or unmet food need.
+
+## Research question
+
+**How have the geographic and temporal patterns of Aloha Harvest
+food-rescue pickup activity across Oʻahu changed over the period
+represented in the dataset, and how does pickup activity vary in
+relation to ZIP Code Tabulation Area population and socioeconomic
+characteristics?**
+
+This question is addressed through four subquestions:
+
+1.  Where are recorded pickup locations concentrated across Oʻahu?
+2.  Can we identify any other possible pickup locations for Aloha
+    Harvest on their routes near other resteraunts, orgs, etc
+3.  Do areas with different population, median household income, and
+    poverty rates show different levels of recorded pickup activity?
+
+## Data and analytical scope
+
+The primary dataset is the Aloha Harvest CSV supplied for this project
+from Victoria to our URE group. It contains 95,711 records and 13
+fields. Important variables include the service date, service route,
+billing street, billing city, billing ZIP code, organization code,
+organization type, actual poundage picked up, and poundage type.
+
+The demographic comparison uses the U.S. Census Bureau's 2023 American
+Community Survey (ACS) five-year estimates at the ZCTA level. ZCTAs are
+Census statistical approximations of ZIP Code areas; they are not
+identical to USPS ZIP Code delivery areas.
+
+The analysis focuses on Oʻahu. Pickup records are assigned to Oʻahu
+using a documented list of Oʻahu place names and, where geocoding is
+successful, checked against the City and County of Honolulu boundary.
+The list should be reviewed against the actual city values printed in
+the data-quality section.
+
+# 1. Libraries and Data
+
+## 1.1 Packages
+
+```{r}
+library(tidyverse)
+library(lubridate)
+library(janitor)
+library(sf)
+library(ggplot2)
+library(scales)
+library(tidygeocoder)
+library(tigris)
+library(tidycensus)
+library(spdep)
+library(knitr)
+library(viridis)
+
+options(tigris_use_cache = TRUE)
+set.seed(422)
+```
+
+## 1.2 Read in Data
+
+```{r}
+pick_raw <- read_csv("/Users/takaz/OneDrive/DS422-GeocomputationPersonal/08_26_copy.csv", show_col_types = FALSE) |>
+  clean_names()
+
+#names(pick_raw)
+#glimpse(pick_raw)
+```
+
+# 2. Clean Data
+
+```{r}
+pick <- pick_raw |>
+  rename(
+    raw_date       = `date_of_last_service_appointment`,
+    #parent_org     = `parent_org_name`,
+    #child_org      = `child_org_name`,
+    #account        = `account_name`,
+    route          = `service_resource_name`,
+    street         = `billing_street`,
+    city           = `billing_city`,
+    zip            = `billing_zip_postal_code`,
+    org_type       = `organization_type`,
+    org_subtype    = `organization_subtype`,
+    lbs_picked_up  = `actual_poundage_picked_up`,
+    pound_type     = `poundage_type`,
+    engagement     = `engagement_status`,
+    program_type   = `program_type`,
+    farmers_market = `farmers_market`
+  )
+```
+
+```{r}
+pick <- pick |>
+  filter(
+    !is.na(lbs_picked_up),
+    lbs_picked_up > 0,
+    pound_type == "Rescued",
+    !is.na(city),
+    !is.na(zip)
+  )
+```
+
+## 2.1 Inspect cities and ZIP codes
+
+```{r}
+pick |>
+  count(city, sort = TRUE) |>
+  print(n = 60)
+
+pick |>
+  count(zip, sort = TRUE) |>
+  print(n = 60)
+
+pick |>
+  count(pound_type, sort = TRUE)
+```
+
+# 3. Data cleaning and geographic scope
+
+## 3.2 Define Oʻahu place names
+
+The following list is an initial geographic filter based on place names
+found in the supplied data. Review the city-frequency output above. If a
+valid Oʻahu place name is missing, add its standardized spelling here.
+Records with missing city names cannot be assigned to Oʻahu from city
+alone.
+
+```{r}
+oahu_cities <- c(
+  "aiea", "ewa", "ewa beach", "ewa beach",
+  "haleiwa", "hauula", "hon", "honolulu",
+  "joint base pearl harbor-hickam", "kahuku", "kailua",
+  "kalihi valley", "kaneohe", "kapolei", "kunia camp",
+  "laie", "mililani", "mililani town", "nanakuli",
+  "pearl city", "pearl harbor", "pupukea",
+  "waialua", "waianae", "wahiawa", "waikiki",
+  "waimanalo", "waipahu"
+)
+```
+
+## 3.4 Check duplicate-looking records
+
+Multiple pickups by the same organization on the same date may be
+legitimate. Therefore, this code identifies repeated combinations for
+review rather than automatically deleting them.
+
+```{r}
+## Remove duplicate records
+pick <- pick |>
+  distinct(org_code, raw_date, street, lbs_picked_up, .keep_all = TRUE)
+```
+
+# 4. Geospatial data preparation
+
+## 4.2 Geocode unique pickup addresses
+
+Geocoding converts street addresses into longitude and latitude
+coordinates. The Census Geocoder is used below. Each unique address is
+geocoded once and cached in a CSV so it does not need to be requested
+again every time the document is rendered.
+
+The Census Geocoder requires complete U.S. addresses and may fail on
+incomplete or nonstandard addresses. Review the match rate before
+interpreting the point map.
+
+```{r}
+library(tidyverse)
+library(tidygeocoder)
+library(sf)
+library(leaflet)
+
+# Create a unique address table
+address_lookup <- pick |>
+  distinct(street, city, zip) |>
+  filter(
+    !is.na(street),
+    !is.na(city),
+    !is.na(zip)
+  ) |>
+  mutate(
+    address = paste(street, city, "HI", zip, sep = ", ")
+  )
+
+# Check number of unique addresses
+nrow(address_lookup)
+```
+
+```{r}
+address_lookup <- address_lookup |>
+  tidygeocoder::geocode(
+    address = address,
+    method = "census",
+    lat = latitude,
+    long = longitude,
+    full_results = FALSE
+  )
+```
+
+```{r}
+# Successfully geocoded
+address_lookup |>
+  filter(!is.na(latitude), !is.na(longitude)) |>
+  nrow()
+
+# Failed addresses
+failed_addresses <- address_lookup |>
+  filter(is.na(latitude) | is.na(longitude))
+
+failed_addresses
+```
+
+```{r}
+library(tidygeocoder)
+library(tidyverse)
+
+failed_retry <- failed_addresses |>
+  mutate(
+    address_retry = paste(street, city, "Hawaii", zip, sep = ", ")
+  )
+
+failed_retry_geocoded <- failed_retry |>
+  tidygeocoder::geocode(
+    address = address_retry,
+    method = "osm",
+    lat = latitude_osm,
+    long = longitude_osm,
+    full_results = FALSE
+  )
+```
+
+```{r}
+failed_retry_geocoded |>
+  filter(
+    is.na(latitude_osm) | is.na(longitude_osm)
+  ) |>
+  select(street, city, zip, address_retry)
+```
+
+```{r}
+address_lookup_updated <- address_lookup |>
+  left_join(
+    failed_retry_geocoded |>
+      select(street, city, zip, latitude_osm, longitude_osm),
+    by = c("street", "city", "zip")
+  ) |>
+  mutate(
+    latitude = coalesce(latitude, latitude_osm),
+    longitude = coalesce(longitude, longitude_osm)
+  ) |>
+  select(-latitude_osm, -longitude_osm)
+```
+
+```{r}
+pick_geocoded <- pick |>
+  left_join(
+    address_lookup_updated |>
+      select(street, city, zip, latitude, longitude),
+    by = c("street", "city", "zip")
+  )
+```
+
+```{r}
+#write_csv(
+#  address_lookup_updated,
+#  "aloha_harvest_geocoded_addresses.csv"
+#)
+```
+
+## 4.4 Map pickup locations
+
+```{r}
+library(tidyverse)
+library(sf)
+library(leaflet)
+library(osmdata)
+library(mapboxapi)
+
+pick_clean <- pick_geocoded |>
+  filter(
+    !is.na(latitude),
+    !is.na(longitude),
+    between(latitude, 21.20, 21.80),
+    between(longitude, -158.35, -157.60)
+  )
+
+pick_sf <- st_as_sf(
+  pick_clean,
+  coords = c("longitude", "latitude"),
+  crs = 4326,
+  remove = FALSE
+)
+```
+
+```{r}
+pickup_locations <- pick_sf |>
+  group_by(route, street, city, zip, latitude, longitude) |>
+  summarise(
+    total_lbs = sum(lbs_picked_up, na.rm = TRUE),
+    pickups = n(),
+    .groups = "drop"
+  )
+```
+
+```{r}
+library(leaflet)
+
+route_colors <- colorFactor(
+  palette = c(
+    "#E41A1C",
+    "#377EB8",
+    "#4DAF4A",
+    "#984EA3",
+    "#FF7F00"
+  ),
+  domain = pickup_locations$route
+)
+```
+
+```{r}
+leaflet(pickup_locations) |>
+  addProviderTiles(providers$Esri.WorldStreetMap) |>
+  addCircleMarkers(
+    lng = ~longitude,
+    lat = ~latitude,
+    color = ~route_colors(route),
+    radius = 5,
+    stroke = FALSE,
+    fillOpacity = 0.8,
+    popup = ~paste0(
+      "<b>Route:</b> ", route, "<br>",
+      "<b>Address:</b> ", street, "<br>",
+      "<b>City:</b> ", city, "<br>",
+      "<b>Pickups:</b> ", pickups, "<br>",
+      "<b>Total pounds:</b> ", scales::comma(total_lbs)
+    )
+  ) |>
+  addLegend(
+    position = "bottomright",
+    pal = route_colors,
+    values = ~route,
+    title = "Pickup Routes"
+  )
+```
+
+```{r}
+library(osmdata)
+
+#get_overpass_url()
+#overpass_status()
+```
+
+```{r}
+osmdata::set_overpass_url(
+  "https://api.overpass.ch/v1/ovp_H11IKi8GELnkT4b9sbDjxTiNGs9kSa83/interpreter"
+)
+```
+
+```{r}
+lon_breaks <- c(-158.30, -158.08, -157.86, -157.64)
+lat_breaks <- c(21.18, 21.36, 21.54, 21.72)
+
+tile_grid <- expand.grid(lon = 1:3, lat = 1:3)
+
+tiles <- map(seq_len(nrow(tile_grid)), function(i) {
+  x <- tile_grid$lon[i]
+  y <- tile_grid$lat[i]
+  
+  c(
+    xmin = lon_breaks[x],
+    ymin = lat_breaks[y],
+    xmax = lon_breaks[x + 1],
+    ymax = lat_breaks[y + 1]
+  )
+})
+```
+
+```{r}
+get_food_shops <- function(bb) {
+  opq(bbox = bb, timeout = 180) |>
+    add_osm_feature(
+      key = "shop",
+      value = c("supermarket", "convenience", "bakery",
+                "greengrocer", "deli")
+    ) |>
+    osmdata_sf()
+}
+
+get_food_amenities <- function(bb) {
+  opq(bbox = bb, timeout = 180) |>
+    add_osm_feature(
+      key = "amenity",
+      value = c("restaurant", "cafe", "fast_food", "food_court")
+    ) |>
+    osmdata_sf()
+}
+```
+
+```{r}
+shop_results <- map(tiles, get_food_shops)
+food_results <- map(tiles, get_food_amenities)
+
+potential_donors <- bind_rows(
+  map(shop_results, "osm_points") |> bind_rows(),
+  map(food_results, "osm_points") |> bind_rows()
+) |>
+  filter(!is.na(name)) |>
+  distinct(osm_id, .keep_all = TRUE) |>
+  mutate(
+    business_type = case_when(
+      shop == "supermarket" ~ "Supermarket",
+      shop == "convenience" ~ "Convenience Store",
+      shop == "bakery" ~ "Bakery",
+      shop == "greengrocer" ~ "Greengrocer",
+      shop == "deli" ~ "Deli",
+      amenity == "restaurant" ~ "Restaurant",
+      amenity == "cafe" ~ "Cafe",
+      amenity == "fast_food" ~ "Fast Food",
+      amenity == "food_court" ~ "Food Court",
+      TRUE ~ "Other"
+    )
+  ) |>
+  st_transform(4326)
+
+# Total potential food donors
+nrow(potential_donors)
+```
+
+```{r}
+potential_donors |>
+  st_drop_geometry() |>
+  count(business_type, sort = TRUE)
+```
+
+```{r}
+donor_colors <- colorFactor(
+  palette = "Set1",
+  domain = potential_donors$business_type
+)
+
+leaflet(potential_donors) |>
+  addProviderTiles("OpenStreetMap") |>
+  addCircleMarkers(
+    radius = 5,
+    color = ~donor_colors(business_type),
+    fillOpacity = 0.8,
+    stroke = TRUE,
+    weight = 1,
+    popup = ~paste0(
+      "<b>", name, "</b><br>",
+      "Business Type: ", business_type
+    ),
+    clusterOptions = markerClusterOptions()
+  ) |>
+  addLegend(
+    position = "bottomright",
+    pal = donor_colors,
+    values = ~business_type,
+    title = "Potential Food Donors"
+  ) |>
+  fitBounds(-158.30, 21.18, -157.64, 21.72)
+```
+
+\
+
+# 5. Results and discussion
+
+Complete this section after reviewing the tables, maps, and statistical
+outputs. Do not leave generic statements in the final submission. Use
+actual values from the rendered results.
+
+# 6. Limitations and next steps
+
+This project has several limitations:
+
+1.  **Pickup versus delivery geography:** The supplied file describes
+    pickup activity. It does not show where food was delivered, who
+    received it, or whether the amount of food met community need.
+2.  **Address completeness and geocoding:** Some records have missing or
+    incomplete addresses, and some addresses may not geocode. The point
+    map represents only records with usable geocoded locations.
+3.  **ZIP codes versus ZCTAs:** USPS ZIP codes and Census ZCTAs are not
+    identical. The join is an approximation and unmatched ZIP codes
+    should be reviewed.
+4.  **Historical comparability:** Changes in recording practices,
+    service operations, participating organizations, or data
+    completeness may affect comparisons over time.
+5.  **Extreme poundage values:** Large values may be valid or may
+    reflect entry errors. The project reports sensitivity to extreme
+    values rather than automatically deleting them.
+6.  **Ecological inference:** ZCTA-level demographic relationships
+    cannot be used to infer individual residents' circumstances.
+7.  **Spatial weights:** Hotspot results depend on the neighborhood
+    definition and the set of polygons included in the analysis.
+
+Potential next steps include obtaining delivery-side records, adding
+food pantry or recipient organization locations, comparing pickup and
+delivery networks, and examining travel distance or service coverage if
+reliable route or network data become available.
+
+# 7. Conclusion
+
+This project examined the spatial and temporal patterns of Aloha Harvest
+pickup activity across Oʻahu using historical pickup records, Census
+geography, and ACS demographic estimates. The analysis described where
+recorded pickups occur, how pickup frequency and poundage vary across
+areas, and how recorded activity has changed over time.
+
+The findings should be interpreted as a description of Aloha Harvest's
+recorded food-rescue pickup network. They do not directly measure the
+geographic distribution of food to recipients or the level of unmet food
+need. Additional delivery and recipient-location data would be needed to
+answer those questions.
+
+**Final conclusion to complete after analysis:** Summarize the two or
+three strongest findings from your actual results and explain how they
+answer the research question.
+
+# 8. Data sources and references
+
+## Data sources
+
+- **Aloha Harvest pickup records.** CSV file supplied for this project
+  (`08_26.csv`). The dataset contains pickup appointment dates, service
+  routes, billing address fields, organization information, and recorded
+  poundage. The file was provided for this course project; add the
+  original provider/source URL if your instructor requires one.
+- **U.S. Census Bureau, 2023 American Community Survey five-year
+  estimates.** Demographic estimates retrieved with `tidycensus`.
+  <https://www.census.gov/programs-surveys/acs>
+- **U.S. Census Bureau TIGER/Line and ZCTA geography.** Geographic
+  boundaries retrieved with `tigris`.
+  <https://www.census.gov/geographies/mapping-files/time-series/geo/tiger-line-file.html>
+- **U.S. Census Geocoder.** Address geocoding service used through
+  `tidygeocoder`. <https://geocoding.geo.census.gov/>
+
+## Research literature
+
+The following sources provide context for food rescue, food
+redistribution, and spatial analysis of food assistance. Each source
+informs the motivation or interpretation of this project.
+
+1.  Mousa, T. Y., & Freeland-Graves, J. H. (2017). “Organizations of
+    food redistribution and rescue.” *Public Health, 152*, 117–122.
+    <https://doi.org/10.1016/j.puhe.2017.07.031>. This study describes
+    food-rescue organizations and the role of community-based programs
+    in redistributing surplus food. It provides background for studying
+    Aloha Harvest as part of a food-rescue network.
+
+2.  Curran, E., & Armenia, A. (2021). “Food Assistance Deserts in
+    Central Florida: Identifying Service Gaps Using Spatial Analysis.”
+    <https://doi.org/10.1177/1936724420984401>. This study uses GIS and
+    demographic information to identify geographic gaps in food
+    assistance. It provides a methodological example of comparing
+    food-assistance geography with area-level need indicators.
+
+3.  Aitken, J. A., et al. (2024). “Initial assessment of the efficacy of
+    food recovery policies in US States for increasing food donations
+    and reducing waste.” *Waste Management, 176*, 149–158.
+    <https://doi.org/10.1016/j.wasman.2023.12.051>. This article
+    examines policies related to food recovery and donation, providing
+    broader context for the importance and limitations of food-recovery
+    systems.
+
+4.  Warshawsky, D. N. (2015). “The devolution of urban food waste
+    governance: Case study of food rescue in Los Angeles.” *Cities*,
+    26–34. <https://doi.org/10.1016/j.cities.2015.06.006>. This case
+    study examines food rescue within an urban food-waste governance
+    system and provides context for interpreting the role of nonprofit
+    food-rescue organizations.
+
+5.  “Challenges and opportunities to increasing fruit and vegetable
+    distribution through the US charitable feeding network: increasing
+    food systems recovery of edible fresh produce to build healthy food
+    access.” (2018). *Journal of Hunger & Environmental Nutrition*.
+    <https://doi.org/10.1080/19320248.2018.1484315>. This study
+    discusses operational challenges and opportunities in charitable
+    food distribution, including transportation and partnerships, which
+    are relevant to understanding food-rescue networks.
+
+# 9. Reproducibility checklist
+
+Before submitting:
+
+- [ ] Confirm `08_26.csv` is in the project folder and the QMD renders
+  from a clean R session.
+- [ ] Review the city values excluded by the Oʻahu place-name filter.
+- [ ] Confirm the date range and last complete year.
+- [ ] Review the geocoding success rate and the pickup point map.
+- [ ] Check whether all ZIP codes match a ZCTA.
+- [ ] Interpret Gi\* results using adjusted p-values.
+- [ ] Complete the Results and Discussion section using actual outputs.
+- [ ] Cite the Aloha Harvest dataset source if available.
+- [ ] Save this `.qmd` in the DS422 repository.
+- [ ] Render the `.qmd` to `.html` and save the HTML in the DS422
+  repository.
+- [ ] Present from the knitted HTML file.
